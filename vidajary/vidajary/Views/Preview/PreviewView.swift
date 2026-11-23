@@ -50,6 +50,23 @@ struct PreviewView: View {
                             .foregroundStyle(isEditing ? .white : .white.opacity(0.6))
                     }
                     .disabled(sortedClips.isEmpty)
+                    Menu {
+                        Picker("Output Orientation", selection: Binding(
+                            get: { project.outputOrientation },
+                            set: { setOutputOrientation($0) }
+                        )) {
+                            ForEach(OutputOrientation.allCases) { o in
+                                Label(o.label, systemImage: o.systemImage).tag(o)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: project.outputOrientation == .portrait
+                              ? "rectangle.portrait" : "rectangle")
+                            .font(.system(size: 20))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .frame(width: 36, height: 44)
+                    }
+                    .disabled(isExporting)
                     Button { showMusicPickerSheet = true } label: {
                         Image(systemName: "music.note")
                             .font(.system(size: 20))
@@ -284,7 +301,8 @@ struct PreviewView: View {
             let result = try await CompositionService.buildComposition(
                 from: sortedClips,
                 in: clipsDirectory(),
-                musicURL: musicURL
+                musicURL: musicURL,
+                orientation: project.outputOrientation
             )
             let item = AVPlayerItem(asset: result.composition)
             item.videoComposition = result.videoComposition
@@ -358,7 +376,8 @@ struct PreviewView: View {
             let result = try await CompositionService.buildComposition(
                 from: sortedClips,
                 in: clipsDirectory(),
-                musicURL: musicURL
+                musicURL: musicURL,
+                orientation: project.outputOrientation
             )
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString + ".mov")
@@ -472,17 +491,29 @@ struct PreviewView: View {
         String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
     }
 
+    private func setOutputOrientation(_ orientation: OutputOrientation) {
+        guard orientation != project.outputOrientation else { return }
+        project.outputOrientation = orientation
+        try? context.save()
+        Task { await detectOrientationFromFirstClip() }
+        scheduleRebuildPlayer()
+    }
+
     private func detectOrientationFromFirstClip() async {
+        switch project.outputOrientation {
+        case .landscape: applyOrientation(landscape: true); return
+        case .portrait: applyOrientation(landscape: false); return
+        case .auto: break
+        }
         guard let firstClip = sortedClips.first else { return }
         let url = clipsDirectory().appendingPathComponent(firstClip.filename)
         let asset = AVURLAsset(url: url)
         guard let track = try? await asset.loadTracks(withMediaType: .video).first else { return }
         let transform = (try? await track.load(.preferredTransform)) ?? .identity
         let naturalSize = (try? await track.load(.naturalSize)) ?? .zero
-        let isRotated = abs(transform.b) > 0.5
-        let orientedWidth = isRotated ? naturalSize.height : naturalSize.width
-        let orientedHeight = isRotated ? naturalSize.width : naturalSize.height
-        applyOrientation(landscape: orientedWidth > orientedHeight)
+        let size = CompositionService.finalDisplaySize(
+            naturalSize: naturalSize, transform: transform, rotationOverride: firstClip.rotationOverride)
+        applyOrientation(landscape: size.width > size.height)
     }
 
     private func applyOrientation(landscape: Bool) {

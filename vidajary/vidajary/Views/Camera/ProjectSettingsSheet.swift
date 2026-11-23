@@ -27,6 +27,15 @@ struct ProjectSettingsSheet: View {
                 Section {
                     Toggle("Save clips to Photos", isOn: Bindable(project).saveClipsToLibrary)
                 }
+                Section {
+                    Picker("Output Orientation", selection: Bindable(project).outputOrientation) {
+                        ForEach(OutputOrientation.allCases) { o in
+                            Text(o.label).tag(o)
+                        }
+                    }
+                } footer: {
+                    Text("Auto uses the orientation of the first clip. Clips that don't match are fitted with black bars.")
+                }
 
                 Section("Archive") {
                     if isExporting {

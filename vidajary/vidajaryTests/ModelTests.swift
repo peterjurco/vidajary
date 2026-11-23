@@ -128,4 +128,21 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(project.musicVolume, 1.0, accuracy: 0.001)
         XCTAssertEqual(project.videoVolume, 1.0, accuracy: 0.001)
     }
+
+    func testOutputOrientationDefaultsToAuto() {
+        let project = Project(name: "Test")
+        XCTAssertEqual(project.outputOrientation, .auto)
+        project.outputOrientation = .portrait
+        XCTAssertEqual(project.outputOrientationRaw, "portrait")
+    }
+
+    func testOutputOrientationApply() {
+        let landscape = CGSize(width: 1920, height: 1080)
+        let portrait = CGSize(width: 1080, height: 1920)
+        XCTAssertEqual(OutputOrientation.auto.apply(to: portrait), portrait)
+        XCTAssertEqual(OutputOrientation.landscape.apply(to: portrait), landscape)
+        XCTAssertEqual(OutputOrientation.landscape.apply(to: landscape), landscape)
+        XCTAssertEqual(OutputOrientation.portrait.apply(to: landscape), portrait)
+        XCTAssertEqual(OutputOrientation.portrait.apply(to: portrait), portrait)
+    }
 }

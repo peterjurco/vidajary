@@ -80,7 +80,8 @@ enum CompositionService {
     static func buildComposition(
         from clips: [Clip],
         in directory: URL,
-        musicURL: URL? = nil
+        musicURL: URL? = nil,
+        orientation: OutputOrientation = .auto
     ) async throws -> CompositionResult {
         let sortedClips = clips.sorted { $0.sortOrder < $1.sortOrder }
         let composition = AVMutableComposition()
@@ -137,11 +138,11 @@ enum CompositionService {
             let naturalSize = try await srcVideo.load(.naturalSize)
             let preferredTransform = try await srcVideo.load(.preferredTransform)
             if renderSize == nil {
-                renderSize = finalDisplaySize(
+                renderSize = orientation.apply(to: finalDisplaySize(
                     naturalSize: naturalSize,
                     transform: preferredTransform,
                     rotationOverride: clip.rotationOverride
-                )
+                ))
                 frameRate = try await srcVideo.load(.nominalFrameRate)
             }
             clipInfos.append((

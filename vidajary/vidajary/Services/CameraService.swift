@@ -10,6 +10,9 @@ final class CameraService: NSObject {
     var onClipRecorded: ((URL, TimeInterval) -> Void)?
 
     private var currentDeviceInput: AVCaptureDeviceInput?
+    // Tracks the physical device orientation via gravity, independent of the
+    // (portrait-locked) UI and of UIDevice orientation notifications.
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private let movieOutput = AVCaptureMovieFileOutput()
     private var recordingStartTime: Date?
 
@@ -22,7 +25,6 @@ final class CameraService: NSObject {
         guard !session.isRunning else { return }
         guard await AVCaptureDevice.requestAccess(for: .video) else { throw CameraError.accessDenied }
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CameraError.accessDenied }
-        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         try configureSession(position: .back)
         DispatchQueue.global(qos: .userInitiated).async { self.session.startRunning() }
     }
@@ -50,6 +52,7 @@ final class CameraService: NSObject {
         session.addInput(videoInput)
         currentDeviceInput = videoInput
         currentPosition = position
+        rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: videoDevice, previewLayer: nil)
 
         if let audioDevice = AVCaptureDevice.default(for: .audio),
            let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
@@ -64,18 +67,10 @@ final class CameraService: NSObject {
 
     func startRecording(to url: URL) {
         guard !isRecording else { return }
-        if let connection = movieOutput.connection(with: .video) {
-            let isFront = currentPosition == .front
-            let angle: CGFloat
-            switch UIDevice.current.orientation {
-            case .landscapeLeft:        angle = isFront ? 180 : 0
-            case .landscapeRight:       angle = isFront ? 0 : 180
-            case .portraitUpsideDown:   angle = 270
-            default:                    angle = 90
-            }
-            if connection.isVideoRotationAngleSupported(angle) {
-                connection.videoRotationAngle = angle
-            }
+        if let connection = movieOutput.connection(with: .video),
+           let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture,
+           connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
         }
         movieOutput.startRecording(to: url, recordingDelegate: self)
         recordingStartTime = Date()
@@ -93,7 +88,6 @@ final class CameraService: NSObject {
     }
 
     func stopSession() {
-        UIDevice.current.endGeneratingDeviceOrientationNotifications()
         DispatchQueue.global(qos: .userInitiated).async {
             self.session.stopRunning()
         }

@@ -9,6 +9,7 @@ struct ProjectArchiveMetadata: Codable {
     var projectName: String
     var musicFilename: String?
     var saveClipsToLibrary: Bool
+    var outputOrientation: String?
     var clips: [ClipMetadata]
 
     struct ClipMetadata: Codable {
@@ -41,6 +42,7 @@ enum ArchiveService {
             projectName: project.name,
             musicFilename: project.musicFilename,
             saveClipsToLibrary: project.saveClipsToLibrary,
+            outputOrientation: project.outputOrientationRaw,
             clips: sortedClips.map {
                 .init(filename: $0.filename, duration: $0.duration,
                       recordedAt: $0.recordedAt, sortOrder: $0.sortOrder,
@@ -308,6 +310,7 @@ enum ArchiveService {
         let project = Project(name: metadata.projectName)
         project.musicFilename = metadata.musicFilename
         project.saveClipsToLibrary = metadata.saveClipsToLibrary
+        if let raw = metadata.outputOrientation { project.outputOrientationRaw = raw }
 
         for m in metadata.clips {
             let clip = Clip(filename: m.filename, duration: m.duration,
