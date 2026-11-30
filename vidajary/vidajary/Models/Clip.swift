@@ -19,6 +19,7 @@ final class Clip {
     var trimEnd: TimeInterval = 0   // seconds from clip start; 0 = use full duration
     var clipVolume: Float = 1.0     // this clip's audio volume (0–1)
     var musicVolume: Float = 1.0    // background music level during this clip (0–1)
+    var timestampSettingRaw: String = ClipTimestampSetting.project.rawValue
 
     init(filename: String, duration: TimeInterval, sortOrder: Int = 0, recordedAt: Date = Date()) {
         self.id = UUID()
@@ -29,6 +30,11 @@ final class Clip {
         self.rotationOverride = 0
         self.trimStart = 0
         self.trimEnd = 0
+    }
+
+    var timestampSetting: ClipTimestampSetting {
+        get { ClipTimestampSetting(rawValue: timestampSettingRaw) }
+        set { timestampSettingRaw = newValue.rawValue }
     }
 
     var effectiveDuration: TimeInterval {

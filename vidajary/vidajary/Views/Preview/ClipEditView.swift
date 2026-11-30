@@ -24,6 +24,10 @@ struct ClipEditView: View {
     @State private var localRotation: Int
     @State private var localClipVolume: Float
     @State private var localMusicVolume: Float
+    @State private var localTimestampSetting: ClipTimestampSetting
+    @State private var currentSourceTime: TimeInterval = 0
+    @State private var renderSize: CGSize = .zero
+    @State private var timeObserverToken: Any?
 
     init(clip: Clip, clipURL: URL, project: Project, clipGlobalStart: CMTime = .zero, resumeTime: Binding<CMTime?> = .constant(nil)) {
         self.clip = clip
@@ -38,6 +42,17 @@ struct ClipEditView: View {
         _localRotation = State(initialValue: clip.rotationOverride)
         _localClipVolume = State(initialValue: clip.clipVolume)
         _localMusicVolume = State(initialValue: clip.musicVolume)
+        _localTimestampSetting = State(initialValue: clip.timestampSetting)
+        _currentSourceTime = State(initialValue: clip.trimStart)
+    }
+
+    /// The format this clip will render with, given the current (unsaved) edit.
+    private var effectiveTimestampFormat: TimestampFormat? {
+        localTimestampSetting.resolved(projectFormat: project.timestampFormat)
+    }
+
+    private var timestampPreviewText: String? {
+        effectiveTimestampFormat?.string(from: clip.recordedAt.addingTimeInterval(currentSourceTime))
     }
 
     var body: some View {
@@ -72,6 +87,7 @@ struct ClipEditView: View {
                         clip.rotationOverride = localRotation
                         clip.clipVolume = localClipVolume
                         clip.musicVolume = localMusicVolume
+                        clip.timestampSetting = localTimestampSetting
                         try? context.save()
                         dismiss()
                     }
@@ -86,6 +102,13 @@ struct ClipEditView: View {
                     if let player {
                         VideoPlayer(player: player)
                             .frame(maxHeight: .infinity)
+                            .overlay {
+                                TimestampOverlayView(
+                                    text: timestampPreviewText,
+                                    renderSize: renderSize,
+                                    position: project.timestampPosition
+                                )
+                            }
                     } else {
                         ProgressView().tint(.white).frame(maxHeight: .infinity)
                     }
@@ -214,6 +237,33 @@ struct ClipEditView: View {
                         .buttonStyle(.plain)
                     }
 
+                    // Timestamp
+                    HStack {
+                        Image(systemName: "clock")
+                            .foregroundStyle(.white.opacity(0.6))
+                            .frame(width: 20)
+                        Text("Timestamp")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.6))
+                        Spacer()
+                        Menu {
+                            Picker("Timestamp", selection: $localTimestampSetting) {
+                                ForEach(ClipTimestampSetting.allCases) { setting in
+                                    Text(timestampMenuLabel(for: setting)).tag(setting)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(timestampMenuLabel(for: localTimestampSetting))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .imageScale(.small)
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                            .frame(height: 36)
+                        }
+                    }
+
                     // Clip audio volume
                     HStack(spacing: 8) {
                         Image(systemName: "waveform")
@@ -262,7 +312,13 @@ struct ClipEditView: View {
                 item.videoComposition = vc
             }
             playerItem = item
-            player = AVPlayer(playerItem: item)
+            let newPlayer = AVPlayer(playerItem: item)
+            player = newPlayer
+            timeObserverToken = newPlayer.addPeriodicTimeObserver(
+                forInterval: CMTime(value: 1, timescale: 4), queue: .main
+            ) { time in
+                if time.isValid { currentSourceTime = time.seconds }
+            }
             _ = await player?.seek(to: CMTimeMakeWithSeconds(localTrimStart, preferredTimescale: 600))
             await loadFilmstrip(asset: asset)
         }
@@ -287,6 +343,10 @@ struct ClipEditView: View {
         }
         .onDisappear {
             player?.pause()
+            if let token = timeObserverToken {
+                player?.removeTimeObserver(token)
+                timeObserverToken = nil
+            }
         }
     }
 
@@ -301,6 +361,7 @@ struct ClipEditView: View {
         clip.rotationOverride = localRotation
         clip.clipVolume = localClipVolume
         clip.musicVolume = localMusicVolume
+        clip.timestampSetting = localTimestampSetting
 
         // Shift sort orders of everything after this clip
         for c in project.clips where c.sortOrder > clip.sortOrder {
@@ -319,6 +380,7 @@ struct ClipEditView: View {
         second.rotationOverride = localRotation
         second.clipVolume = localClipVolume
         second.musicVolume = localMusicVolume
+        second.timestampSetting = localTimestampSetting
         project.clips.append(second)
 
         // Tell PreviewView to resume at the split point in the global timeline
@@ -339,6 +401,7 @@ struct ClipEditView: View {
         let renderSize = CompositionService.finalDisplaySize(
             naturalSize: naturalSize, transform: preferredTransform, rotationOverride: rotation)
         guard renderSize.width > 0, renderSize.height > 0 else { return nil }
+        self.renderSize = renderSize
         let transform = CompositionService.fitTransform(
             naturalSize: naturalSize, preferredTransform: preferredTransform,
             rotationOverride: rotation, renderSize: renderSize)
@@ -371,6 +434,11 @@ struct ClipEditView: View {
             }
         }
         filmstrip = images
+    }
+
+    private func timestampMenuLabel(for setting: ClipTimestampSetting) -> String {
+        guard setting == .project else { return setting.label }
+        return "Project (\(project.timestampFormat?.label ?? "Off"))"
     }
 
     private func formattedTime(_ t: TimeInterval) -> String {

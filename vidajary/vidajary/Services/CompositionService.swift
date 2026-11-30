@@ -5,6 +5,8 @@ struct CompositionResult {
     let videoComposition: AVMutableVideoComposition?
     let audioMix: AVMutableAudioMix?
     let clipRanges: [(id: UUID, start: CMTime, end: CMTime)]
+    /// Timestamp text to show over the video, on the composition timeline.
+    var timestampSegments: [TimestampSegment] = []
 }
 
 enum CompositionService {
@@ -81,7 +83,8 @@ enum CompositionService {
         from clips: [Clip],
         in directory: URL,
         musicURL: URL? = nil,
-        orientation: OutputOrientation = .auto
+        orientation: OutputOrientation = .auto,
+        projectTimestampFormat: TimestampFormat? = nil
     ) async throws -> CompositionResult {
         let sortedClips = clips.sorted { $0.sortOrder < $1.sortOrder }
         let composition = AVMutableComposition()
@@ -114,6 +117,7 @@ enum CompositionService {
         var frameRate: Float = 30
         var clipInfos: [(timeRange: CMTimeRange, naturalSize: CGSize, preferredTransform: CGAffineTransform, rotationOverride: Int)] = []
         var clipTimelineInfos: [ClipTimelineInfo] = []
+        var timestampSegments: [TimestampSegment] = []
 
         for clip in sortedClips {
             let url = directory.appendingPathComponent(clip.filename)
@@ -161,6 +165,15 @@ enum CompositionService {
 
             let clipStart = cursor
             cursor = CMTimeAdd(cursor, trimmedDuration)
+
+            if let format = clip.timestampSetting.resolved(projectFormat: projectTimestampFormat) {
+                timestampSegments += TimestampOverlay.segments(
+                    format: format,
+                    wallClockStart: clip.recordedAt.addingTimeInterval(clip.trimStart),
+                    timelineStart: clipStart.seconds,
+                    duration: trimmedDuration.seconds
+                )
+            }
 
             clipTimelineInfos.append(ClipTimelineInfo(
                 id: clip.id,
@@ -259,7 +272,13 @@ enum CompositionService {
             (id: info.id, start: info.startTime, end: info.endTime)
         }
 
-        return CompositionResult(composition: composition, videoComposition: videoComposition, audioMix: audioMix, clipRanges: clipRanges)
+        return CompositionResult(
+            composition: composition,
+            videoComposition: videoComposition,
+            audioMix: audioMix,
+            clipRanges: clipRanges,
+            timestampSegments: TimestampOverlay.merged(timestampSegments)
+        )
     }
 
     // MARK: - Private helpers

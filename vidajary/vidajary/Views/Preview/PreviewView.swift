@@ -26,6 +26,9 @@ struct PreviewView: View {
     @State private var rebuildTask: Task<Void, Never>?
     @State private var clipRanges: [(id: UUID, start: CMTime, end: CMTime)] = []
     @State private var pendingResumeTime: CMTime? = nil
+    @State private var timestampSegments: [TimestampSegment] = []
+    @State private var currentTimestampText: String?
+    @State private var renderSize: CGSize = .zero
 
     var sortedClips: [Clip] {
         project.clips.sorted { $0.sortOrder < $1.sortOrder }
@@ -67,6 +70,7 @@ struct PreviewView: View {
                             .frame(width: 36, height: 44)
                     }
                     .disabled(isExporting)
+                    timestampMenu
                     Button { showMusicPickerSheet = true } label: {
                         Image(systemName: "music.note")
                             .font(.system(size: 20))
@@ -85,6 +89,13 @@ struct PreviewView: View {
                     if let player {
                         VideoPlayer(player: player)
                             .frame(height: 260)
+                            .overlay {
+                                TimestampOverlayView(
+                                    text: currentTimestampText,
+                                    renderSize: renderSize,
+                                    position: project.timestampPosition
+                                )
+                            }
                     } else {
                         Color.black.frame(height: 260)
                     }
@@ -302,7 +313,8 @@ struct PreviewView: View {
                 from: sortedClips,
                 in: clipsDirectory(),
                 musicURL: musicURL,
-                orientation: project.outputOrientation
+                orientation: project.outputOrientation,
+                projectTimestampFormat: project.timestampFormat
             )
             let item = AVPlayerItem(asset: result.composition)
             item.videoComposition = result.videoComposition
@@ -316,6 +328,10 @@ struct PreviewView: View {
                 await player?.seek(to: time)
             }
             clipRanges = result.clipRanges
+            timestampSegments = result.timestampSegments
+            renderSize = result.videoComposition?.renderSize ?? .zero
+            currentTimestampText = TimestampOverlay.text(
+                at: player?.currentTime().seconds ?? 0, in: timestampSegments)
             isPlaying = false
             startTimeObserver()
         } catch {
@@ -328,8 +344,10 @@ struct PreviewView: View {
         stopTimeObserver()
         guard let player else { return }
         let ranges = clipRanges
+        let segments = timestampSegments
         let interval = CMTime(value: 1, timescale: 10)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+            currentTimestampText = TimestampOverlay.text(at: time.seconds, in: segments)
             let found = ranges.first {
                 CMTimeCompare(time, $0.start) >= 0 && CMTimeCompare(time, $0.end) < 0
             }
@@ -377,13 +395,21 @@ struct PreviewView: View {
                 from: sortedClips,
                 in: clipsDirectory(),
                 musicURL: musicURL,
-                orientation: project.outputOrientation
+                orientation: project.outputOrientation,
+                projectTimestampFormat: project.timestampFormat
             )
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString + ".mov")
+            let videoComposition = result.videoComposition.map {
+                TimestampOverlay.exportComposition(
+                    from: $0,
+                    segments: result.timestampSegments,
+                    position: project.timestampPosition
+                )
+            }
             try await ExportService.export(
                 composition: result.composition,
-                videoComposition: result.videoComposition,
+                videoComposition: videoComposition,
                 audioMix: result.audioMix,
                 to: tmp,
                 onProgress: { [self] p in exportProgress = p }
@@ -424,9 +450,15 @@ struct PreviewView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(clip.recordedAt.formatted(date: .abbreviated, time: .shortened))
                     .font(.subheadline)
-                Text(formattedDuration((clip.trimEnd > 0 ? clip.trimEnd : clip.duration) - clip.trimStart))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text(formattedDuration((clip.trimEnd > 0 ? clip.trimEnd : clip.duration) - clip.trimStart))
+                    if clip.timestampSetting.resolved(projectFormat: project.timestampFormat) != nil {
+                        Image(systemName: "clock")
+                            .imageScale(.small)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             Spacer()
             Button {
@@ -489,6 +521,43 @@ struct PreviewView: View {
 
     private func formattedDuration(_ seconds: TimeInterval) -> String {
         String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
+    }
+
+    private var timestampMenu: some View {
+        Menu {
+            Picker("Timestamp", selection: Binding(
+                get: { project.timestampFormat },
+                set: { setTimestampFormat($0) }
+            )) {
+                Text("Off").tag(TimestampFormat?.none)
+                ForEach(TimestampFormat.allCases) { f in
+                    Text(f.label).tag(TimestampFormat?.some(f))
+                }
+            }
+            Menu("Position") {
+                Picker("Position", selection: Binding(
+                    get: { project.timestampPosition },
+                    set: { project.timestampPosition = $0; try? context.save() }
+                )) {
+                    ForEach(TimestampPosition.allCases) { p in
+                        Text(p.label).tag(p)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "clock")
+                .font(.system(size: 20))
+                .foregroundStyle(project.timestampFormat != nil ? .white : .white.opacity(0.6))
+                .frame(width: 36, height: 44)
+        }
+        .disabled(isExporting)
+    }
+
+    private func setTimestampFormat(_ format: TimestampFormat?) {
+        guard format != project.timestampFormat else { return }
+        project.timestampFormat = format
+        try? context.save()
+        scheduleRebuildPlayer()
     }
 
     private func setOutputOrientation(_ orientation: OutputOrientation) {

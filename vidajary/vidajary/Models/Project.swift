@@ -17,6 +17,8 @@ final class Project {
     var musicVolume: Float = 1.0
     var videoVolume: Float = 1.0
     var outputOrientationRaw: String = OutputOrientation.auto.rawValue
+    var timestampFormatRaw: String? = nil   // nil = no project-wide timestamp
+    var timestampPositionRaw: String = TimestampPosition.bottomRight.rawValue
     @Relationship(deleteRule: .cascade, inverse: \Clip.project) var clips: [Clip]
 
     init(name: String) {
@@ -33,6 +35,17 @@ final class Project {
     var outputOrientation: OutputOrientation {
         get { OutputOrientation(rawValue: outputOrientationRaw) ?? .auto }
         set { outputOrientationRaw = newValue.rawValue }
+    }
+
+    /// Project-wide timestamp format applied to every clip that doesn't override it.
+    var timestampFormat: TimestampFormat? {
+        get { timestampFormatRaw.flatMap(TimestampFormat.init(rawValue:)) }
+        set { timestampFormatRaw = newValue?.rawValue }
+    }
+
+    var timestampPosition: TimestampPosition {
+        get { TimestampPosition(rawValue: timestampPositionRaw) ?? .bottomRight }
+        set { timestampPositionRaw = newValue.rawValue }
     }
 
     var totalDuration: TimeInterval {

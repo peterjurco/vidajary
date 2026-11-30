@@ -36,6 +36,23 @@ struct ProjectSettingsSheet: View {
                 } footer: {
                     Text("Auto uses the orientation of the first clip. Clips that don't match are fitted with black bars.")
                 }
+                Section {
+                    Picker("Timestamp", selection: Bindable(project).timestampFormat) {
+                        Text("Off").tag(TimestampFormat?.none)
+                        ForEach(TimestampFormat.allCases) { f in
+                            Text(f.label).tag(TimestampFormat?.some(f))
+                        }
+                    }
+                    if project.timestampFormat != nil || project.clips.contains(where: { $0.timestampSetting != .project }) {
+                        Picker("Position", selection: Bindable(project).timestampPosition) {
+                            ForEach(TimestampPosition.allCases) { p in
+                                Text(p.label).tag(p)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("Burns the recording time into the exported video. Individual clips can override this in Edit Clip.")
+                }
 
                 Section("Archive") {
                     if isExporting {

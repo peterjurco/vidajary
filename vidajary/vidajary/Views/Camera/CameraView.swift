@@ -126,7 +126,9 @@ struct CameraView: View {
     private func setupCamera() async {
         try? await camera.setup()
         camera.onClipRecorded = { url, duration in
-            let clip = Clip(filename: url.lastPathComponent, duration: duration, sortOrder: project.clips.count)
+            // The callback fires when recording ends; store when it started.
+            let clip = Clip(filename: url.lastPathComponent, duration: duration, sortOrder: project.clips.count,
+                            recordedAt: Date().addingTimeInterval(-duration))
             project.clips.append(clip)
             project.lastRecordedAt = Date()
             try? context.save()

@@ -10,6 +10,8 @@ struct ProjectArchiveMetadata: Codable {
     var musicFilename: String?
     var saveClipsToLibrary: Bool
     var outputOrientation: String?
+    var timestampFormat: String?
+    var timestampPosition: String?
     var clips: [ClipMetadata]
 
     struct ClipMetadata: Codable {
@@ -22,6 +24,7 @@ struct ProjectArchiveMetadata: Codable {
         var trimEnd: TimeInterval
         var clipVolume: Float
         var musicVolume: Float
+        var timestampSetting: String?
     }
 }
 
@@ -43,11 +46,14 @@ enum ArchiveService {
             musicFilename: project.musicFilename,
             saveClipsToLibrary: project.saveClipsToLibrary,
             outputOrientation: project.outputOrientationRaw,
+            timestampFormat: project.timestampFormatRaw,
+            timestampPosition: project.timestampPositionRaw,
             clips: sortedClips.map {
                 .init(filename: $0.filename, duration: $0.duration,
                       recordedAt: $0.recordedAt, sortOrder: $0.sortOrder,
                       rotationOverride: $0.rotationOverride, trimStart: $0.trimStart,
-                      trimEnd: $0.trimEnd, clipVolume: $0.clipVolume, musicVolume: $0.musicVolume)
+                      trimEnd: $0.trimEnd, clipVolume: $0.clipVolume, musicVolume: $0.musicVolume,
+                      timestampSetting: $0.timestampSettingRaw)
             }
         )
         let encoder = JSONEncoder()
@@ -311,6 +317,8 @@ enum ArchiveService {
         project.musicFilename = metadata.musicFilename
         project.saveClipsToLibrary = metadata.saveClipsToLibrary
         if let raw = metadata.outputOrientation { project.outputOrientationRaw = raw }
+        project.timestampFormatRaw = metadata.timestampFormat
+        if let raw = metadata.timestampPosition { project.timestampPositionRaw = raw }
 
         for m in metadata.clips {
             let clip = Clip(filename: m.filename, duration: m.duration,
@@ -320,6 +328,7 @@ enum ArchiveService {
             clip.trimEnd = m.trimEnd
             clip.clipVolume = m.clipVolume
             clip.musicVolume = m.musicVolume
+            if let raw = m.timestampSetting { clip.timestampSettingRaw = raw }
             project.clips.append(clip)
         }
         context.insert(project)
