@@ -379,7 +379,21 @@ struct PreviewView: View {
         }
     }
 
+    /// Exports the whole project (with music) to the Photos library.
     private func exportVideo() async {
+        await export(clips: sortedClips, includeMusic: true)
+    }
+
+    /// Renders a single clip with its edits (trim, rotation, volume, timestamp),
+    /// without project music, and saves it to the Photos library.
+    private func saveClipToLibrary(_ clip: Clip) async {
+        player?.pause()
+        isPlaying = false
+        await export(clips: [clip], includeMusic: false)
+    }
+
+    private func export(clips: [Clip], includeMusic: Bool) async {
+        guard !isExporting, !clips.isEmpty else { return }
         isExporting = true
         exportProgress = 0
         // Keep the screen awake so auto-lock can't suspend the export mid-render.
@@ -390,9 +404,11 @@ struct PreviewView: View {
             UIApplication.shared.isIdleTimerDisabled = false
         }
         do {
-            let musicURL = project.musicFilename.map { clipsDirectory().appendingPathComponent($0) }
+            let musicURL = includeMusic
+                ? project.musicFilename.map { clipsDirectory().appendingPathComponent($0) }
+                : nil
             let result = try await CompositionService.buildComposition(
-                from: sortedClips,
+                from: clips,
                 in: clipsDirectory(),
                 musicURL: musicURL,
                 orientation: project.outputOrientation,
@@ -487,6 +503,24 @@ struct PreviewView: View {
             .buttonStyle(.plain)
         }
         .foregroundStyle(.white)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button {
+                Task { await saveClipToLibrary(clip) }
+            } label: {
+                Label("Save Clip to Library", systemImage: "square.and.arrow.down")
+            }
+            .disabled(isExporting)
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                Task { await saveClipToLibrary(clip) }
+            } label: {
+                Label("Save", systemImage: "square.and.arrow.down")
+            }
+            .tint(.blue)
+            .disabled(isExporting)
+        }
         .id(clip.id)
         .listRowBackground(
             clip.id == currentClipID
