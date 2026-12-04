@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import LinkPresentation
 
 struct ProjectSettingsSheet: View {
     @Environment(\.modelContext) private var context
@@ -12,7 +13,6 @@ struct ProjectSettingsSheet: View {
 
     @State private var isExporting = false
     @State private var archiveURL: URL?
-    @State private var showShareSheet = false
     @State private var exportError: String?
     @State private var exportResult: ExportResult? = nil
 
@@ -106,25 +106,6 @@ struct ProjectSettingsSheet: View {
             } message: {
                 Text(exportError ?? "")
             }
-            .sheet(isPresented: $showShareSheet, onDismiss: {
-                UIApplication.shared.isIdleTimerDisabled = false
-                if let url = archiveURL {
-                    try? FileManager.default.removeItem(at: url)
-                    archiveURL = nil
-                }
-            }) {
-                if let url = archiveURL {
-                    ShareSheet(items: [url]) { completed, error in
-                        if let error {
-                            exportResult = .failure(error.localizedDescription)
-                        } else if completed {
-                            exportResult = .success
-                        }
-                        // cancelled (completed == false, error == nil): no feedback
-                    }
-                    .onAppear { isExporting = false }
-                }
-            }
             .alert(
                 exportResult == .success ? "Exported Successfully" : "Export Failed",
                 isPresented: .init(get: { exportResult != nil }, set: { if !$0 { exportResult = nil } })
@@ -154,14 +135,50 @@ struct ProjectSettingsSheet: View {
             do {
                 try ArchiveService.export(project: project, to: tempURL)
                 archiveURL = tempURL
-                showShareSheet = true
-                // isExporting cleared in sheet's onAppear to avoid gap before sheet presents
+                isExporting = false
+                presentArchiveShareSheet(for: tempURL)
             } catch {
+                // Don't leave a partly written archive taking up space.
+                try? FileManager.default.removeItem(at: tempURL)
                 isExporting = false
                 UIApplication.shared.isIdleTimerDisabled = false
                 exportError = error.localizedDescription
             }
         }
+    }
+
+    /// Presents the system share sheet for the finished archive. It's presented
+    /// directly with UIKit rather than wrapped in a SwiftUI sheet, and is given the
+    /// archive's name and icon up front: otherwise it inspects the file to build its
+    /// preview, which for a multi-GB archive leaves a black screen for a long time.
+    private func presentArchiveShareSheet(for url: URL) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        guard var top = scene?.keyWindow?.rootViewController else {
+            finishSharing(url: url, completed: false, error: nil)
+            return
+        }
+        while let presented = top.presentedViewController { top = presented }
+
+        let vc = UIActivityViewController(activityItems: [ArchiveShareItem(url: url)], applicationActivities: nil)
+        vc.popoverPresentationController?.sourceView = top.view
+        vc.completionWithItemsHandler = { _, completed, _, error in
+            finishSharing(url: url, completed: completed, error: error)
+        }
+        top.present(vc, animated: true)
+    }
+
+    private func finishSharing(url: URL, completed: Bool, error: Error?) {
+        UIApplication.shared.isIdleTimerDisabled = false
+        // The archive is a full copy of the project; free the space right away.
+        try? FileManager.default.removeItem(at: url)
+        archiveURL = nil
+        if let error {
+            exportResult = .failure(error.localizedDescription)
+        } else if completed {
+            exportResult = .success
+        }
+        // cancelled (completed == false, error == nil): no feedback
     }
 
     private func deleteProject() {
@@ -181,17 +198,29 @@ struct ProjectSettingsSheet: View {
 
 // MARK: - Share sheet wrapper
 
-private struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    var onComplete: (Bool, Error?) -> Void = { _, _ in }
+/// Share-sheet item for the archive file. Supplying the preview metadata here
+/// stops the share sheet from reading the (possibly huge) file to build one.
+private final class ArchiveShareItem: NSObject, UIActivityItemSource {
+    let url: URL
+    init(url: URL) { self.url = url }
 
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        vc.completionWithItemsHandler = { _, completed, _, error in
-            onComplete(completed, error)
-        }
-        return vc
+    func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        url
     }
 
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        url
+    }
+
+    func activityViewControllerLinkMetadata(_ activityViewController: UIActivityViewController) -> LPLinkMetadata? {
+        let metadata = LPLinkMetadata()
+        metadata.title = url.lastPathComponent
+        if let icon = UIImage(systemName: "doc.zipper") {
+            metadata.iconProvider = NSItemProvider(object: icon)
+        }
+        return metadata
+    }
 }
