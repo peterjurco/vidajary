@@ -3,10 +3,23 @@ import AVFoundation
 struct CompositionResult {
     let composition: AVMutableComposition
     let videoComposition: AVMutableVideoComposition?
-    let audioMix: AVMutableAudioMix?
+    var audioMix: AVMutableAudioMix?
     let clipRanges: [(id: UUID, start: CMTime, end: CMTime)]
     /// Timestamp text to show over the video, on the composition timeline.
     var timestampSegments: [TimestampSegment] = []
+    /// Where each clip sits on the composition timeline.
+    var timeline: [ClipTimelineEntry] = []
+    /// Composition track holding the clips' own audio, if any clip has audio.
+    var clipAudioTrackID: CMPersistentTrackID?
+    /// Composition track holding the background music, if any.
+    var musicTrackID: CMPersistentTrackID?
+}
+
+struct ClipTimelineEntry {
+    let id: UUID
+    let start: CMTime
+    let end: CMTime
+    let hasAudio: Bool
 }
 
 enum CompositionService {
@@ -99,35 +112,29 @@ enum CompositionService {
             return CompositionResult(composition: composition, videoComposition: nil, audioMix: nil, clipRanges: [])
         }
 
-        struct ClipTimelineInfo {
-            let id: UUID
-            let startTime: CMTime
-            let endTime: CMTime
-            let clipVolume: Float
-            let musicVolume: Float
-            let hasAudio: Bool
-        }
-
         let audioTrack = composition.addMutableTrack(
             withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid
         )
+
+        // Open all clip files up front, in parallel. Files already opened by an
+        // earlier build come straight from the cache.
+        let cache = ClipAssetCache.shared
+        await cache.prefetch(sortedClips.map { directory.appendingPathComponent($0.filename) })
+
         var audioInserted = false
         var cursor = CMTime.zero
         var renderSize: CGSize?
         var frameRate: Float = 30
         var clipInfos: [(timeRange: CMTimeRange, naturalSize: CGSize, preferredTransform: CGAffineTransform, rotationOverride: Int)] = []
-        var clipTimelineInfos: [ClipTimelineInfo] = []
+        var timeline: [ClipTimelineEntry] = []
         var timestampSegments: [TimestampSegment] = []
 
         for clip in sortedClips {
+            try Task.checkCancellation()
             let url = directory.appendingPathComponent(clip.filename)
-            let asset = AVURLAsset(url: url)
-
-            let fullDuration: CMTime
-            do { fullDuration = try await asset.load(.duration) }
-            catch { continue }  // skip damaged or missing clips
-
-            guard fullDuration.isValid, fullDuration.seconds > 0 else { continue }
+            // Skip damaged or missing clips.
+            guard let info = await cache.info(for: url) else { continue }
+            let fullDuration = info.duration
 
             let trimStartTime = CMTimeMakeWithSeconds(clip.trimStart, preferredTimescale: 600)
             let trimEndSeconds = clip.trimEnd > 0 ? clip.trimEnd : fullDuration.seconds
@@ -136,28 +143,25 @@ enum CompositionService {
             guard trimmedDuration.seconds > 0 else { continue }
             let sourceRange = CMTimeRange(start: trimStartTime, duration: trimmedDuration)
 
-            guard let srcVideo = try? await asset.loadTracks(withMediaType: .video).first else { continue }
-            guard (try? videoTrack.insertTimeRange(sourceRange, of: srcVideo, at: cursor)) != nil else { continue }
+            guard (try? videoTrack.insertTimeRange(sourceRange, of: info.videoTrack, at: cursor)) != nil else { continue }
 
-            let naturalSize = try await srcVideo.load(.naturalSize)
-            let preferredTransform = try await srcVideo.load(.preferredTransform)
             if renderSize == nil {
                 renderSize = orientation.apply(to: finalDisplaySize(
-                    naturalSize: naturalSize,
-                    transform: preferredTransform,
+                    naturalSize: info.naturalSize,
+                    transform: info.preferredTransform,
                     rotationOverride: clip.rotationOverride
                 ))
-                frameRate = try await srcVideo.load(.nominalFrameRate)
+                frameRate = info.frameRate
             }
             clipInfos.append((
                 timeRange: CMTimeRange(start: cursor, duration: trimmedDuration),
-                naturalSize: naturalSize,
-                preferredTransform: preferredTransform,
+                naturalSize: info.naturalSize,
+                preferredTransform: info.preferredTransform,
                 rotationOverride: clip.rotationOverride
             ))
 
             var hasAudio = false
-            if let srcAudio = try? await asset.loadTracks(withMediaType: .audio).first,
+            if let srcAudio = info.audioTrack,
                (try? audioTrack?.insertTimeRange(sourceRange, of: srcAudio, at: cursor)) != nil {
                 audioInserted = true
                 hasAudio = true
@@ -175,14 +179,7 @@ enum CompositionService {
                 )
             }
 
-            clipTimelineInfos.append(ClipTimelineInfo(
-                id: clip.id,
-                startTime: clipStart,
-                endTime: cursor,
-                clipVolume: clip.clipVolume,
-                musicVolume: clip.musicVolume,
-                hasAudio: hasAudio
-            ))
+            timeline.append(ClipTimelineEntry(id: clip.id, start: clipStart, end: cursor, hasAudio: hasAudio))
         }
 
         if !audioInserted, let at = audioTrack { composition.removeTrack(at) }
@@ -217,68 +214,75 @@ enum CompositionService {
             totalDuration: cursor
         )
 
-        // Build audioMix
-        let needsAudioMix = audioInserted || musicCompositionTrack != nil
-        var audioMix: AVMutableAudioMix? = nil
-        if needsAudioMix {
-            var params: [AVMutableAudioMixInputParameters] = []
-
-            // Per-clip volume automation on the single merged audio track.
-            // setVolume ramps between keyframes, so we pin each clip's volume just
-            // before its boundary to make transitions instantaneous.
-            if audioInserted, let track = audioTrack {
-                let p = AVMutableAudioMixInputParameters()
-                p.trackID = track.trackID
-                let oneSample = CMTime(value: 1, timescale: 44100)
-                for info in clipTimelineInfos where info.hasAudio {
-                    p.setVolume(info.clipVolume, at: info.startTime)
-                    let pinTime = CMTimeSubtract(info.endTime, oneSample)
-                    if CMTimeCompare(pinTime, info.startTime) > 0 {
-                        p.setVolume(info.clipVolume, at: pinTime)
-                    }
-                }
-                params.append(p)
-            }
-
-            // Music volume automation with 0.3s ramps at level-changing boundaries
-            if let mt = musicCompositionTrack {
-                let p = AVMutableAudioMixInputParameters()
-                p.trackID = mt.trackID
-                let rampDuration = CMTimeMakeWithSeconds(0.3, preferredTimescale: 600)
-
-                if let first = clipTimelineInfos.first {
-                    p.setVolume(first.musicVolume, at: .zero)
-                }
-                for i in 1..<clipTimelineInfos.count {
-                    let prev = clipTimelineInfos[i - 1]
-                    let curr = clipTimelineInfos[i]
-                    if prev.musicVolume != curr.musicVolume {
-                        p.setVolumeRamp(
-                            fromStartVolume: prev.musicVolume,
-                            toEndVolume: curr.musicVolume,
-                            timeRange: CMTimeRange(start: curr.startTime, duration: rampDuration)
-                        )
-                    }
-                }
-                params.append(p)
-            }
-
-            let mix = AVMutableAudioMix()
-            mix.inputParameters = params
-            audioMix = mix
-        }
-
-        let clipRanges = clipTimelineInfos.map { info in
-            (id: info.id, start: info.startTime, end: info.endTime)
-        }
-
-        return CompositionResult(
+        var result = CompositionResult(
             composition: composition,
             videoComposition: videoComposition,
-            audioMix: audioMix,
-            clipRanges: clipRanges,
+            audioMix: nil,
+            clipRanges: timeline.map { (id: $0.id, start: $0.start, end: $0.end) },
             timestampSegments: TimestampOverlay.merged(timestampSegments)
         )
+        result.timeline = timeline
+        result.clipAudioTrackID = audioInserted ? audioTrack?.trackID : nil
+        result.musicTrackID = musicCompositionTrack?.trackID
+        result.audioMix = audioMix(for: result, clips: sortedClips)
+        return result
+    }
+
+    /// Builds the volume automation for a composition from the clips' current
+    /// volume settings. Volumes don't change the composition itself, so after a
+    /// volume-only edit this can be applied to the existing player item.
+    static func audioMix(for result: CompositionResult, clips: [Clip]) -> AVMutableAudioMix? {
+        guard result.clipAudioTrackID != nil || result.musicTrackID != nil else { return nil }
+        let volumes = Dictionary(clips.map { ($0.id, (clip: $0.clipVolume, music: $0.musicVolume)) },
+                                 uniquingKeysWith: { a, _ in a })
+        let entries = result.timeline.map { entry in
+            (entry: entry, clipVolume: volumes[entry.id]?.clip ?? 1, musicVolume: volumes[entry.id]?.music ?? 1)
+        }
+        var params: [AVMutableAudioMixInputParameters] = []
+
+        // Per-clip volume automation on the single merged audio track.
+        // setVolume ramps between keyframes, so we pin each clip's volume just
+        // before its boundary to make transitions instantaneous.
+        if let trackID = result.clipAudioTrackID {
+            let p = AVMutableAudioMixInputParameters()
+            p.trackID = trackID
+            let oneSample = CMTime(value: 1, timescale: 44100)
+            for e in entries where e.entry.hasAudio {
+                p.setVolume(e.clipVolume, at: e.entry.start)
+                let pinTime = CMTimeSubtract(e.entry.end, oneSample)
+                if CMTimeCompare(pinTime, e.entry.start) > 0 {
+                    p.setVolume(e.clipVolume, at: pinTime)
+                }
+            }
+            params.append(p)
+        }
+
+        // Music volume automation with 0.3s ramps at level-changing boundaries
+        if let trackID = result.musicTrackID {
+            let p = AVMutableAudioMixInputParameters()
+            p.trackID = trackID
+            let rampDuration = CMTimeMakeWithSeconds(0.3, preferredTimescale: 600)
+
+            if let first = entries.first {
+                p.setVolume(first.musicVolume, at: .zero)
+            }
+            for i in entries.indices.dropFirst() {
+                let prev = entries[i - 1]
+                let curr = entries[i]
+                if prev.musicVolume != curr.musicVolume {
+                    p.setVolumeRamp(
+                        fromStartVolume: prev.musicVolume,
+                        toEndVolume: curr.musicVolume,
+                        timeRange: CMTimeRange(start: curr.entry.start, duration: rampDuration)
+                    )
+                }
+            }
+            params.append(p)
+        }
+
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = params
+        return mix
     }
 
     // MARK: - Private helpers

@@ -59,13 +59,18 @@ enum ExportService {
     }
 
     /// Saves a video file to the user's Photos library.
-    static func saveToPhotoLibrary(url: URL) async throws {
+    /// When `creationDate` is given, Photos files the video under that date
+    /// instead of the time it was saved.
+    static func saveToPhotoLibrary(url: URL, creationDate: Date? = nil) async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw ExportError.photoLibraryAccessDenied
         }
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            let request = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            if let creationDate {
+                request?.creationDate = creationDate
+            }
         }
     }
 }

@@ -81,19 +81,14 @@ func makeTestVideo(at url: URL, duration: Double = 1.0, testCase: XCTestCase) th
 
     let fps: Int32 = 30
     let totalFrames = Int(duration * Double(fps))
-    for frame in 0..<totalFrames {
-        while !videoInput.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
-        let time = CMTime(value: CMTimeValue(frame), timescale: fps)
-        adaptor.append(pixelBuffer, withPresentationTime: time)
-    }
-    videoInput.markAsFinished()
-
-    // Write silent audio samples (PCM → AAC-encoded in the file)
     let totalSamples = Int(duration * sampleRate)
     let chunkSize = 4096
+    var frame = 0
     var samplesWritten = 0
-    while samplesWritten < totalSamples {
-        while !audioInput.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
+
+    // Appends the next chunk of silent audio (PCM → AAC-encoded in the file).
+    // Returns false if the sample buffer couldn't be created.
+    func appendNextAudioChunk() -> Bool {
         let count = min(chunkSize, totalSamples - samplesWritten)
         var blockBuffer: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
@@ -106,7 +101,7 @@ func makeTestVideo(at url: URL, duration: Double = 1.0, testCase: XCTestCase) th
             dataLength: count * 2,
             flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &blockBuffer
-        ) == noErr, let blockBuffer else { break }
+        ) == noErr, let blockBuffer else { return false }
         CMBlockBufferFillDataBytes(with: 0, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: count * 2)
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
@@ -130,8 +125,37 @@ func makeTestVideo(at url: URL, duration: Double = 1.0, testCase: XCTestCase) th
         )
         if let sampleBuffer { audioInput.append(sampleBuffer) }
         samplesWritten += count
+        return true
     }
-    audioInput.markAsFinished()
+
+    // Feed video and audio alternately. The writer interleaves the tracks, so it
+    // stops accepting video frames until matching audio arrives; writing all video
+    // first would wait forever for clips longer than about a second.
+    var videoDone = false
+    var audioDone = false
+    while !videoDone || !audioDone {
+        var progressed = false
+        if !videoDone, videoInput.isReadyForMoreMediaData {
+            if frame < totalFrames {
+                adaptor.append(pixelBuffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: fps))
+                frame += 1
+            } else {
+                videoInput.markAsFinished()
+                videoDone = true
+            }
+            progressed = true
+        }
+        if !audioDone, audioInput.isReadyForMoreMediaData {
+            if samplesWritten < totalSamples, appendNextAudioChunk() {
+                // appended
+            } else {
+                audioInput.markAsFinished()
+                audioDone = true
+            }
+            progressed = true
+        }
+        if !progressed { Thread.sleep(forTimeInterval: 0.01) }
+    }
 
     let expectation = testCase.expectation(description: "AVAssetWriter finish")
     writer.finishWriting { expectation.fulfill() }

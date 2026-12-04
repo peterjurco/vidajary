@@ -25,10 +25,16 @@ struct PreviewView: View {
     @State private var timeObserverToken: Any?
     @State private var rebuildTask: Task<Void, Never>?
     @State private var clipRanges: [(id: UUID, start: CMTime, end: CMTime)] = []
-    @State private var pendingResumeTime: CMTime? = nil
     @State private var timestampSegments: [TimestampSegment] = []
     @State private var currentTimestampText: String?
     @State private var renderSize: CGSize = .zero
+    /// Inputs and result of the last preview build, used to skip rebuilds
+    /// when nothing that affects the composition changed.
+    @State private var lastBuildKey: BuildKey?
+    @State private var lastMixKey: [MixKey] = []
+    @State private var lastResult: CompositionResult?
+    /// Which file and rotation each cached thumbnail was made from.
+    @State private var thumbnailKeys: [UUID: String] = [:]
 
     var sortedClips: [Clip] {
         project.clips.sorted { $0.sortOrder < $1.sortOrder }
@@ -253,9 +259,7 @@ struct PreviewView: View {
             ClipEditView(
                 clip: clip,
                 clipURL: clipsDirectory().appendingPathComponent(clip.filename),
-                project: project,
-                clipGlobalStart: clipRanges.first(where: { $0.id == clip.id })?.start ?? .zero,
-                resumeTime: $pendingResumeTime
+                project: project
             )
             .onDisappear {
                 scheduleRebuildPlayer()
@@ -292,21 +296,81 @@ struct PreviewView: View {
 
     private func scheduleRebuildPlayer() {
         rebuildTask?.cancel()
-        rebuildTask = Task { await rebuildPlayer() }
+        rebuildTask = Task {
+            await rebuildPlayer()
+            guard !Task.isCancelled else { return }
+            await refreshThumbnails()
+        }
+    }
+
+    /// Everything about the project that changes the composition's video or
+    /// timing. Volumes are tracked separately because they only affect the audio mix.
+    private struct BuildKey: Equatable {
+        struct ClipKey: Equatable {
+            let id: UUID
+            let filename: String
+            let trimStart: TimeInterval
+            let trimEnd: TimeInterval
+            let rotation: Int
+            let timestamp: String
+        }
+        let clips: [ClipKey]
+        let music: String?
+        let orientation: OutputOrientation
+        let timestampFormat: TimestampFormat?
+    }
+
+    private struct MixKey: Equatable {
+        let id: UUID
+        let clipVolume: Float
+        let musicVolume: Float
+    }
+
+    private func currentBuildKey() -> BuildKey {
+        BuildKey(
+            clips: sortedClips.map {
+                .init(id: $0.id, filename: $0.filename, trimStart: $0.trimStart, trimEnd: $0.trimEnd,
+                      rotation: $0.rotationOverride, timestamp: $0.timestampSettingRaw)
+            },
+            music: project.musicFilename,
+            orientation: project.outputOrientation,
+            timestampFormat: project.timestampFormat
+        )
+    }
+
+    private func currentMixKey() -> [MixKey] {
+        sortedClips.map { MixKey(id: $0.id, clipVolume: $0.clipVolume, musicVolume: $0.musicVolume) }
     }
 
     private func rebuildPlayer() async {
-        stopTimeObserver()
         guard !sortedClips.isEmpty else {
+            stopTimeObserver()
             player = nil
             clipRanges = []
+            lastBuildKey = nil
+            lastResult = nil
             isEditing = false
             return
         }
-        let preservedTime = pendingResumeTime ?? player?.currentTime()
-        pendingResumeTime = nil
+
+        let buildKey = currentBuildKey()
+        let mixKey = currentMixKey()
+
+        // Nothing that affects the video changed: keep the current player item,
+        // and if only volumes changed, swap in a new audio mix.
+        if buildKey == lastBuildKey, let result = lastResult, let item = player?.currentItem {
+            if mixKey != lastMixKey {
+                item.audioMix = CompositionService.audioMix(for: result, clips: sortedClips)
+                lastMixKey = mixKey
+            }
+            return
+        }
+
+        stopTimeObserver()
+        let preservedTime = player?.currentTime()
         isRebuildingPlayer = true
-        defer { isRebuildingPlayer = false }
+        // A cancelled build was replaced by a newer one, which owns the spinner.
+        defer { if !Task.isCancelled { isRebuildingPlayer = false } }
         do {
             let musicURL = project.musicFilename.map { clipsDirectory().appendingPathComponent($0) }
             let result = try await CompositionService.buildComposition(
@@ -316,6 +380,7 @@ struct PreviewView: View {
                 orientation: project.outputOrientation,
                 projectTimestampFormat: project.timestampFormat
             )
+            guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: result.composition)
             item.videoComposition = result.videoComposition
             item.audioMix = result.audioMix
@@ -330,14 +395,18 @@ struct PreviewView: View {
             clipRanges = result.clipRanges
             timestampSegments = result.timestampSegments
             renderSize = result.videoComposition?.renderSize ?? .zero
+            lastBuildKey = buildKey
+            lastMixKey = mixKey
+            lastResult = result
             currentTimestampText = TimestampOverlay.text(
                 at: player?.currentTime().seconds ?? 0, in: timestampSegments)
             isPlaying = false
             startTimeObserver()
+        } catch is CancellationError {
+            return
         } catch {
             exportError = error.localizedDescription
         }
-        await loadThumbnails()
     }
 
     private func startTimeObserver() {
@@ -361,18 +430,39 @@ struct PreviewView: View {
         timeObserverToken = nil
     }
 
-    private func loadThumbnails() async {
+    /// Generates thumbnails only for clips that don't have one yet, or whose
+    /// file or rotation changed since theirs was made. Runs after the preview
+    /// is ready, so it never holds up the "Generating preview" spinner.
+    private func refreshThumbnails() async {
         let dir = clipsDirectory()
-        for clip in sortedClips {
-            let url = dir.appendingPathComponent(clip.filename)
-            let asset = AVURLAsset(url: url)
+        let clips = sortedClips
+        let liveIDs = Set(clips.map(\.id))
+        for id in thumbnails.keys where !liveIDs.contains(id) {
+            thumbnails[id] = nil
+            thumbnailKeys[id] = nil
+        }
+        // Clips that share a file and rotation (duplicates) share a thumbnail.
+        var made: [String: UIImage] = [:]
+        for clip in clips {
+            if Task.isCancelled { return }
+            let key = "\(clip.filename)|\(clip.rotationOverride)"
+            if thumbnailKeys[clip.id] == key, thumbnails[clip.id] != nil { continue }
+            if let image = made[key] {
+                thumbnails[clip.id] = image
+                thumbnailKeys[clip.id] = key
+                continue
+            }
+            let asset = AVURLAsset(url: dir.appendingPathComponent(clip.filename))
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 120, height: 80)
             do {
                 let (cgImage, _) = try await generator.image(at: .zero)
                 let image = UIImage(cgImage: cgImage)
-                thumbnails[clip.id] = clip.rotationOverride == 0 ? image : image.rotated(by: clip.rotationOverride)
+                let final = clip.rotationOverride == 0 ? image : image.rotated(by: clip.rotationOverride)
+                thumbnails[clip.id] = final
+                thumbnailKeys[clip.id] = key
+                made[key] = final
             } catch {
                 // Skip clips where thumbnail generation fails
             }
@@ -381,7 +471,7 @@ struct PreviewView: View {
 
     /// Exports the whole project (with music) to the Photos library.
     private func exportVideo() async {
-        await export(clips: sortedClips, includeMusic: true)
+        await export(clips: sortedClips, includeMusic: true, creationDate: nil)
     }
 
     /// Renders a single clip with its edits (trim, rotation, volume, timestamp),
@@ -389,10 +479,15 @@ struct PreviewView: View {
     private func saveClipToLibrary(_ clip: Clip) async {
         player?.pause()
         isPlaying = false
-        await export(clips: [clip], includeMusic: false)
+        // File it in Photos at the moment the kept part of the clip was recorded.
+        await export(
+            clips: [clip],
+            includeMusic: false,
+            creationDate: clip.recordedAt.addingTimeInterval(clip.trimStart)
+        )
     }
 
-    private func export(clips: [Clip], includeMusic: Bool) async {
+    private func export(clips: [Clip], includeMusic: Bool, creationDate: Date?) async {
         guard !isExporting, !clips.isEmpty else { return }
         isExporting = true
         exportProgress = 0
@@ -430,7 +525,7 @@ struct PreviewView: View {
                 to: tmp,
                 onProgress: { [self] p in exportProgress = p }
             )
-            try await ExportService.saveToPhotoLibrary(url: tmp)
+            try await ExportService.saveToPhotoLibrary(url: tmp, creationDate: creationDate)
             try? FileManager.default.removeItem(at: tmp)
             showExportSuccess = true
         } catch {
@@ -506,6 +601,11 @@ struct PreviewView: View {
         .contentShape(Rectangle())
         .contextMenu {
             Button {
+                duplicateClip(clip)
+            } label: {
+                Label("Duplicate", systemImage: "plus.square.on.square")
+            }
+            Button {
                 Task { await saveClipToLibrary(clip) }
             } label: {
                 Label("Save Clip to Library", systemImage: "square.and.arrow.down")
@@ -529,6 +629,33 @@ struct PreviewView: View {
         )
     }
 
+    /// Inserts a copy of `clip` (same source file, same edits) right after it,
+    /// so different parts of one recording can be used as separate clips.
+    private func duplicateClip(_ clip: Clip) {
+        for c in project.clips where c.sortOrder > clip.sortOrder {
+            c.sortOrder += 1
+        }
+        let copy = Clip(
+            filename: clip.filename,
+            duration: clip.duration,
+            sortOrder: clip.sortOrder + 1,
+            recordedAt: clip.recordedAt
+        )
+        copy.trimStart = clip.trimStart
+        copy.trimEnd = clip.trimEnd
+        copy.rotationOverride = clip.rotationOverride
+        copy.clipVolume = clip.clipVolume
+        copy.musicVolume = clip.musicVolume
+        copy.timestampSetting = clip.timestampSetting
+        project.clips.append(copy)
+        if let thumb = thumbnails[clip.id] {
+            thumbnails[copy.id] = thumb
+            thumbnailKeys[copy.id] = thumbnailKeys[clip.id]
+        }
+        try? context.save()
+        scheduleRebuildPlayer()
+    }
+
     private func reorderClips(from source: IndexSet, to destination: Int) {
         var clips = sortedClips
         clips.move(fromOffsets: source, toOffset: destination)
@@ -536,7 +663,7 @@ struct PreviewView: View {
             clip.sortOrder = index
         }
         try? context.save()
-        Task { await rebuildPlayer() }
+        scheduleRebuildPlayer()
     }
 
     private func deleteClips(at offsets: IndexSet) {
@@ -546,7 +673,9 @@ struct PreviewView: View {
             project.clips.removeAll { $0.id == clip.id }
             let stillReferenced = project.clips.contains { $0.filename == clip.filename }
             if !stillReferenced {
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(clip.filename))
+                let url = dir.appendingPathComponent(clip.filename)
+                ClipAssetCache.shared.remove(url)
+                try? FileManager.default.removeItem(at: url)
             }
         }
         try? context.save()

@@ -7,8 +7,6 @@ struct ClipEditView: View {
     var clip: Clip
     let clipURL: URL
     var project: Project
-    var clipGlobalStart: CMTime = .zero
-    @Binding var resumeTime: CMTime?
 
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
@@ -29,12 +27,10 @@ struct ClipEditView: View {
     @State private var renderSize: CGSize = .zero
     @State private var timeObserverToken: Any?
 
-    init(clip: Clip, clipURL: URL, project: Project, clipGlobalStart: CMTime = .zero, resumeTime: Binding<CMTime?> = .constant(nil)) {
+    init(clip: Clip, clipURL: URL, project: Project) {
         self.clip = clip
         self.clipURL = clipURL
         self.project = project
-        self.clipGlobalStart = clipGlobalStart
-        _resumeTime = resumeTime
         _localTrimStart = State(initialValue: clip.trimStart)
         _localTrimEnd = State(
             initialValue: min(clip.duration, clip.trimEnd > 0 ? clip.trimEnd : clip.duration)
@@ -73,14 +69,6 @@ struct ClipEditView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                     Spacer()
-                    Button {
-                        splitClip()
-                    } label: {
-                        Image(systemName: "scissors")
-                            .font(.system(size: 18))
-                            .foregroundStyle(.yellow.opacity(0.85))
-                            .frame(width: 44, height: 44)
-                    }
                     Button("Done") {
                         clip.trimStart = localTrimStart
                         clip.trimEnd = localTrimEnd
@@ -348,47 +336,6 @@ struct ClipEditView: View {
                 timeObserverToken = nil
             }
         }
-    }
-
-    private func splitClip() {
-        guard let splitSeconds = player?.currentTime().seconds,
-              splitSeconds > localTrimStart + 0.1,
-              splitSeconds < localTrimEnd - 0.1 else { return }
-
-        // Save current edits into the first segment
-        clip.trimStart = localTrimStart
-        clip.trimEnd = splitSeconds
-        clip.rotationOverride = localRotation
-        clip.clipVolume = localClipVolume
-        clip.musicVolume = localMusicVolume
-        clip.timestampSetting = localTimestampSetting
-
-        // Shift sort orders of everything after this clip
-        for c in project.clips where c.sortOrder > clip.sortOrder {
-            c.sortOrder += 1
-        }
-
-        // Create second segment referencing the same source file
-        let second = Clip(
-            filename: clip.filename,
-            duration: clip.duration,
-            sortOrder: clip.sortOrder + 1,
-            recordedAt: clip.recordedAt
-        )
-        second.trimStart = splitSeconds
-        second.trimEnd = localTrimEnd
-        second.rotationOverride = localRotation
-        second.clipVolume = localClipVolume
-        second.musicVolume = localMusicVolume
-        second.timestampSetting = localTimestampSetting
-        project.clips.append(second)
-
-        // Tell PreviewView to resume at the split point in the global timeline
-        let localOffset = CMTimeMakeWithSeconds(splitSeconds - localTrimStart, preferredTimescale: 600)
-        resumeTime = CMTimeAdd(clipGlobalStart, localOffset)
-
-        try? context.save()
-        dismiss()
     }
 
     private func buildRotationComposition(asset: AVURLAsset, rotation: Int) async -> AVMutableVideoComposition? {
