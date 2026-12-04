@@ -32,6 +32,26 @@ struct ContentView: View {
             if activeProject == nil, !lastActiveProjectID.isEmpty {
                 activeProject = projects.first { $0.id.uuidString == lastActiveProjectID }
             }
+            #if DEBUG
+            printLeftoverFiles()
+            #endif
         }
     }
+
+    #if DEBUG
+    /// Prints which stored files no project uses to the Xcode console. Deletes nothing.
+    private func printLeftoverFiles() {
+        let projectFiles = projects.map { project in
+            var files = Set(project.clips.map(\.filename))
+            if let music = project.musicFilename { files.insert(music) }
+            return (name: project.name, files: files)
+        }
+        let report = StorageReport.make(
+            projectFiles: projectFiles,
+            clipsDirectory: clipsDirectory(),
+            tempDirectory: FileManager.default.temporaryDirectory
+        )
+        print(report.text)
+    }
+    #endif
 }

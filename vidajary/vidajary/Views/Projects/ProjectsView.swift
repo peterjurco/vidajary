@@ -14,6 +14,7 @@ struct ProjectsView: View {
     @State private var showImporter = false
     @State private var importError: String?
     @State private var pendingDeleteOffsets: IndexSet? = nil
+    @State private var projectSizes: [UUID: Int64] = [:]
 
     var body: some View {
         NavigationStack {
@@ -42,7 +43,7 @@ struct ProjectsView: View {
                                 Text(project.name)
                                     .font(.headline)
                                     .foregroundStyle(.primary)
-                                Text("\(project.clips.count) clips · \(formattedDuration(project.totalDuration))")
+                                Text(subtitle(for: project))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -74,6 +75,9 @@ struct ProjectsView: View {
             }
             .task {
                 await loadThumbnails()
+            }
+            .task(id: sizeKey) {
+                await loadSizes()
             }
             .navigationTitle("Projects")
             .toolbar {
@@ -149,7 +153,9 @@ struct ProjectsView: View {
         for index in offsets {
             let project = projects[index]
             for clip in project.clips {
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(clip.filename))
+                let url = dir.appendingPathComponent(clip.filename)
+                ClipAssetCache.shared.remove(url)
+                try? FileManager.default.removeItem(at: url)
             }
             context.delete(project)
         }
@@ -171,6 +177,31 @@ struct ProjectsView: View {
                 // No thumbnail for this project
             }
         }
+    }
+
+    private func subtitle(for project: Project) -> String {
+        var parts = ["\(project.clips.count) clips", formattedDuration(project.totalDuration)]
+        if let bytes = projectSizes[project.id] { parts.append(StorageReport.format(bytes)) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Changes whenever a project's files may have changed, so sizes are recomputed.
+    private var sizeKey: [String] {
+        projects.map { "\($0.id)|\($0.clips.count)|\($0.musicFilename ?? "")" }
+    }
+
+    /// Disk space each project's files take (a file shared by duplicated clips counts once).
+    private func loadSizes() async {
+        let dir = clipsDirectory()
+        let input = projects.map { project -> (UUID, Set<String>) in
+            var files = Set(project.clips.map(\.filename))
+            if let music = project.musicFilename { files.insert(music) }
+            return (project.id, files)
+        }
+        let sizes = await Task.detached(priority: .utility) {
+            Dictionary(uniqueKeysWithValues: input.map { ($0.0, StorageReport.totalSize(of: $0.1, in: dir)) })
+        }.value
+        projectSizes = sizes
     }
 
     private func formattedDuration(_ seconds: TimeInterval) -> String {
