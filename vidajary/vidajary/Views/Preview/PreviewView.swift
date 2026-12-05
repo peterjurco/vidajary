@@ -40,6 +40,11 @@ struct PreviewView: View {
         project.clips.sorted { $0.sortOrder < $1.sortOrder }
     }
 
+    /// Clips as shown in the list: newest (last in the video) on top.
+    var displayedClips: [Clip] {
+        Array(sortedClips.reversed())
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -172,7 +177,7 @@ struct PreviewView: View {
                 } else {
                     ScrollViewReader { proxy in
                         List {
-                            ForEach(sortedClips) { clip in
+                            ForEach(displayedClips) { clip in
                                 clipRow(clip)
                             }
                             .onDelete(perform: deleteClips)
@@ -657,10 +662,11 @@ struct PreviewView: View {
     }
 
     private func reorderClips(from source: IndexSet, to destination: Int) {
-        var clips = sortedClips
+        // Offsets are in the displayed (reversed) order.
+        var clips = displayedClips
         clips.move(fromOffsets: source, toOffset: destination)
         for (index, clip) in clips.enumerated() {
-            clip.sortOrder = index
+            clip.sortOrder = clips.count - 1 - index
         }
         try? context.save()
         scheduleRebuildPlayer()
@@ -668,7 +674,7 @@ struct PreviewView: View {
 
     private func deleteClips(at offsets: IndexSet) {
         let dir = clipsDirectory()
-        let toDelete = offsets.map { sortedClips[$0] }
+        let toDelete = offsets.map { displayedClips[$0] }
         for clip in toDelete {
             project.clips.removeAll { $0.id == clip.id }
             let stillReferenced = project.clips.contains { $0.filename == clip.filename }
